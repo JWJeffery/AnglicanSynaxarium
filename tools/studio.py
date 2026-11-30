@@ -101,6 +101,32 @@ def audio_files(folder):
     return sorted(f for f in os.listdir(folder) if f.lower().endswith(AUDIO_EXT) and not f.startswith("."))
 
 
+def newer(path, than):
+    """True if path exists and was written at or after the file `than`."""
+    return os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(than)
+
+
+def new_recordings():
+    """Recordings in incoming/ that do not yet have a finished copy in mastered/."""
+    return [f for f in audio_files(INCOMING)
+            if not newer(os.path.join(MASTERED, os.path.splitext(f)[0] + ".mp3"), os.path.join(INCOMING, f))]
+
+
+def new_mastered():
+    """Mastered files not yet added to audio/ (or changed since they were added)."""
+    have = {e["key"] for e in read_json(MANIFEST, {"episodes": []})["episodes"]}
+    out = []
+    for f in audio_files(MASTERED):
+        md = ADD.day_from_name(f)
+        key = ADD.special_from_name(f) or (f"{md[0]:02d}-{md[1]:02d}" if md else None)
+        if not (key and key in have and newer(os.path.join(AUDIO, key + ".mp3"), os.path.join(MASTERED, f))):
+            out.append(f)
+    return out
+
+
+AUDIO_MARK = os.path.join(DOWNLOADS, ".audio-downloaded")  # when audio.zip was last downloaded
+
+
 def clean_name(name):
     name = os.path.basename(name.replace("\\", "/"))
     name = re.sub(r'[<>:"|?*\x00-\x1f]', "", name).strip().lstrip(".")
@@ -155,7 +181,7 @@ def run_job(jid, steps):
     log("Finished." if ok else "Stopped: something needs attention (see above).")
 
 
-def make_zips(log):
+def make_zips(log, everything=False):
     os.makedirs(DOWNLOADS, exist_ok=True)
     if os.path.isdir(DIST):
         out = os.path.join(DOWNLOADS, "site.zip")
@@ -171,11 +197,17 @@ def make_zips(log):
         log("No built site yet (dist/ is missing). Build the site first.")
         return False
     names = [e["file"] for e in read_json(MANIFEST, {"episodes": []})["episodes"] if os.path.exists(os.path.join(AUDIO, e["file"]))]
+    if not everything and os.path.exists(AUDIO_MARK):
+        # only recordings added or changed since audio.zip was last downloaded
+        names = [f for f in names if os.path.getmtime(os.path.join(AUDIO, f)) > os.path.getmtime(AUDIO_MARK)]
+        log("audio.zip holds only recordings added since you last downloaded it.")
+    else:
+        log("audio.zip holds every recording.")
     out = os.path.join(DOWNLOADS, "audio.zip")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         for f in names:
             z.write(os.path.join(AUDIO, f), f)
-    log(f"audio.zip: {len(names)} recordings, {mb(os.path.getsize(out))}")
+    log(f"audio.zip: {len(names)} recordings, {mb(os.path.getsize(out))}" + (" (nothing new to upload)" if not names else ""))
     return True
 
 
@@ -298,9 +330,10 @@ TEMPLATES = {
     "volume.html": """{% extends 'base.html' %}{% block body %}
 <h2>2. Volume</h2>
 <div class="card"><p>Evens out the loudness of every recording so they all sound equally loud: <b>-16 LUFS</b> for stereo, <b>-19 LUFS</b> for mono, with peaks kept under -1 dBTP (the Apple Podcasts standard). Your originals are never changed; the results go to the mastered folder. It takes about a minute per recording.</p>
-<form method="post" action="/volume/run" style="display:inline"><input type="hidden" name="t" value="{{ token }}"><button class="primary" {% if not incoming %}disabled{% endif %}>Even out the volume of {{ incoming }} recording{{ '' if incoming == 1 else 's' }}</button></form>
+<form method="post" action="/volume/run" style="display:inline"><input type="hidden" name="t" value="{{ token }}"><button class="primary" {% if not incoming %}disabled{% endif %}>Even out the volume of {{ incoming }} new recording{{ '' if incoming == 1 else 's' }}</button></form>
 <form method="post" action="/volume/check" style="display:inline"><input type="hidden" name="t" value="{{ token }}"><button {% if not mastered %}disabled{% endif %}>Re-measure the mastered files</button></form>
-<p class="hint">It evens out volume only. It does not remove noise or trim silence. A recording with a loud cough or mic bump may be flagged; fix that spike in GarageBand and export again.</p></div>
+<p class="hint">Only new recordings are processed; ones already in the mastered folder are left alone. Each recording is set to the same standard on its own, so the old ones never need redoing. It evens out volume only. It does not remove noise or trim silence. A recording with a loud cough or mic bump may be flagged; fix that spike in GarageBand and export again (a re-exported file counts as new).</p>
+<form method="post" action="/volume/redo" onsubmit="return confirm('Master every recording in the incoming folder again? This takes about a minute each.')"><input type="hidden" name="t" value="{{ token }}"><button {% if not total %}disabled{% endif %}>Redo all {{ total }} recordings</button></form></div>
 <div class="card"><h3>Mastered ({{ mastered|length }})</h3>
 {% if mastered %}<p class="hint">Listen to a few before you go on. Check the quiet and loud ones especially.</p>
 <table><tr><th>File</th><th>Size</th><th>Listen</th></tr>
@@ -311,7 +344,8 @@ TEMPLATES = {
     "schedule.html": """{% extends 'base.html' %}{% block body %}
 <h2>3. Schedule</h2>
 <div class="card"><p>Adds the mastered recordings to the podcast and gives each its release time (6:00 a.m. on its own day by default). Listeners and apps see an episode only after its release time, so you can add a whole month ahead.</p>
-<form method="post" action="/schedule/add"><input type="hidden" name="t" value="{{ token }}"><button class="primary" {% if not mastered %}disabled{% endif %}>Add {{ mastered }} mastered recording{{ '' if mastered == 1 else 's' }} to the schedule</button></form></div>
+<form method="post" action="/schedule/add"><input type="hidden" name="t" value="{{ token }}"><button class="primary" {% if not mastered %}disabled{% endif %}>Add {{ mastered }} new mastered recording{{ '' if mastered == 1 else 's' }} to the schedule</button></form>
+<p class="hint">Episodes already on the schedule are left alone and keep their release times.</p></div>
 <div class="card"><h3>Scheduled episodes ({{ rows|length }})</h3>
 {% if rows %}<form method="post" action="/schedule/save"><input type="hidden" name="t" value="{{ token }}">
 <table><tr><th>Day</th><th>Title</th><th>Release ({{ zone }})</th><th>Length</th><th>Status</th><th>Listen</th><th></th></tr>
@@ -349,7 +383,9 @@ TEMPLATES = {
 <div class="card"><h3>A. Build the site</h3><p>Rebuilds the website and the podcast feed, and checks them. It stops with a message if anything is wrong.</p>
 <form method="post" action="/publish/build"><input type="hidden" name="t" value="{{ token }}"><button class="primary">Build the site</button></form></div>
 <div class="card"><h3>B. Make the files to upload</h3><p>Packs the built site into <b>site.zip</b> and your recordings into <b>audio.zip</b>.</p>
-<form method="post" action="/publish/zip"><input type="hidden" name="t" value="{{ token }}"><button class="primary">Make site.zip and audio.zip</button></form>
+<form method="post" action="/publish/zip" style="display:inline"><input type="hidden" name="t" value="{{ token }}"><button class="primary">Make site.zip and audio.zip (new recordings only)</button></form>
+<form method="post" action="/publish/zip-all" style="display:inline"><input type="hidden" name="t" value="{{ token }}"><button>Make them with every recording</button></form>
+<p class="hint">audio.zip holds only the recordings added since you last downloaded it, so you upload just the new days. Use the second button if the server's audio folder ever needs refilling.</p>
 {% if zips %}<p>{% for z in zips %}<a class="btn" href="/download/{{ z.name }}">Download {{ z.name }}</a> <span class="muted">{{ z.size }}, made {{ z.when }}</span><br>{% endfor %}</p>{% endif %}
 <p class="hint">Upload with cPanel File Manager: extract <b>site.zip</b> in the web folder, and extract <b>audio.zip</b> inside its <b>audio</b> folder (create it the first time).</p></div>
 <div class="card"><h3>C. Save to GitHub</h3><p>Saves your schedule and settings (<code>data/episodes.json</code> and <code>site.config.json</code>) so they are not lost.</p>
@@ -447,7 +483,7 @@ def delete_recording():
 @app.get("/volume")
 def volume():
     m = [{"name": f, "size": mb(os.path.getsize(os.path.join(MASTERED, f)))} for f in audio_files(MASTERED)]
-    return page("volume.html", "volume", "Volume", incoming=len(audio_files(INCOMING)), mastered=m)
+    return page("volume.html", "volume", "Volume", incoming=len(new_recordings()), total=len(audio_files(INCOMING)), mastered=m)
 
 
 def go(title, steps, nxt, fallback):
@@ -458,6 +494,11 @@ def go(title, steps, nxt, fallback):
 @app.post("/volume/run")
 def volume_run():
     return go("Evening out the volume", [[sys.executable, "-u", "tools/master-episodes.py", "incoming/"]], "/volume", "/volume")
+
+
+@app.post("/volume/redo")
+def volume_redo():
+    return go("Evening out the volume (all recordings)", [[sys.executable, "-u", "tools/master-episodes.py", "--redo", "incoming/"]], "/volume", "/volume")
 
 
 @app.post("/volume/check")
@@ -473,7 +514,7 @@ def schedule():
         rows.append({"key": e["key"], "file": e["file"], "title": title_for(e["key"]), "local": to_local(e["published"]),
                      "length": f"{int(e['seconds']) // 60}:{int(e['seconds']) % 60:02d}", "live": e["published"] <= now,
                      "present": os.path.exists(os.path.join(AUDIO, e["file"]))})
-    return page("schedule.html", "schedule", "Schedule", rows=rows, mastered=len(audio_files(MASTERED)), zone=str(zone()))
+    return page("schedule.html", "schedule", "Schedule", rows=rows, mastered=len(new_mastered()), zone=str(zone()))
 
 
 @app.post("/schedule/add")
@@ -566,6 +607,11 @@ def publish_zip():
     return go("Making the files to upload", [make_zips], "/publish", "/publish")
 
 
+@app.post("/publish/zip-all")
+def publish_zip_all():
+    return go("Making the files to upload (every recording)", [lambda log: make_zips(log, everything=True)], "/publish", "/publish")
+
+
 @app.post("/publish/git")
 def publish_git():
     return go("Saving to GitHub", [save_to_github], "/publish", "/publish")
@@ -591,6 +637,11 @@ def files(kind, name):
 def download(name):
     if name not in ("site.zip", "audio.zip"):
         abort(404)
+    if name == "audio.zip" and os.path.exists(os.path.join(DOWNLOADS, name)):
+        # remember when this zip was made, so the next one holds only recordings added after it
+        made = os.path.getmtime(os.path.join(DOWNLOADS, name))
+        open(AUDIO_MARK, "w").close()
+        os.utime(AUDIO_MARK, (made, made))
     return send_from_directory(DOWNLOADS, name, as_attachment=True)
 
 

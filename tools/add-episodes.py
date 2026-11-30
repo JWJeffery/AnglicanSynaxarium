@@ -15,6 +15,8 @@ What it does for each MP3:
   5. Records the episode in data/episodes.json with its release time (default 06:00 Pacific
      on the day itself, starting from 2026-11-01). An episode already in the list keeps its
      release time unless you pass --reschedule.
+  An episode already in the list whose audio/MM-DD.mp3 is newer than the file you give it is skipped,
+  so adding a few new days never redoes the ones already done. Use --redo to do them all again.
 
 Then upload everything in audio/ to the /audio/ folder on the server (see README).
 """
@@ -78,6 +80,7 @@ def main():
     ap.add_argument("--reschedule", action="store_true", help="reset release times of episodes already listed")
     ap.add_argument("--no-tags", action="store_true", help="do not write ID3 tags into the copies")
     ap.add_argument("--dry-run", action="store_true", help="show what would happen and change nothing")
+    ap.add_argument("--redo", action="store_true", help="copy, tag and measure every file again, even ones already added")
     a = ap.parse_args()
 
     cfg = json.load(open(CONFIG, encoding="utf-8"))
@@ -96,7 +99,7 @@ def main():
     if not files:
         sys.exit("No MP3 files found.")
 
-    seen, problems, done = {}, 0, 0
+    seen, problems, done, already = {}, 0, 0, 0
     for f in files:
         label = os.path.basename(f)
         special = special_from_name(f)
@@ -115,6 +118,11 @@ def main():
             problems += 1
             continue
         seen[key] = label
+        dest = os.path.join(OUT, f"{key}.mp3")
+        if (key in have and os.path.exists(dest) and os.path.getmtime(dest) >= os.path.getmtime(f)
+                and not (a.redo or a.reschedule)):
+            already += 1  # already added from this same recording: leave it alone
+            continue
         try:
             audio = MP3(f)
         except Exception as e:  # not an MP3, or damaged
@@ -138,7 +146,6 @@ def main():
             when, shifted = datetime.now(timezone.utc).replace(microsecond=0), False
         else:
             when, shifted = release_instant(md[0], md[1], start, feed["release_time"], feed["release_zone"])
-        dest = os.path.join(OUT, f"{key}.mp3")
         if a.dry_run:
             print(f"WOULD ADD {label} -> audio/{key}.mp3  ({info.length / 60:.1f} min, {info.bitrate // 1000} kbps)  release {when:%Y-%m-%d %H:%M} UTC")
             continue
@@ -164,6 +171,8 @@ def main():
         shift = "  (no February 29 next year: released the evening of Feb 28)" if shifted else ""
         print(f"ADDED    {label} -> audio/{key}.mp3  {final.info.length / 60:.1f} min, {os.path.getsize(dest) / 1e6:.1f} MB, release {published}{extra}{shift}")
 
+    if already:
+        print(f"Already added, skipped: {already} episode(s). (Use --redo to add them again.)")
     if a.dry_run:
         return
     manifest["episodes"] = sorted(have.values(), key=lambda e: e["published"])

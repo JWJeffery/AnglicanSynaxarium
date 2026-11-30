@@ -13,6 +13,8 @@ What it does for each recording:
      with peaks held at -1.5 dBTP, so the MP3 stays under -1 dBTP after encoding.
   3. Writes the result to mastered/ as an MP3 (128 kbps, 44.1 kHz) with the same file name.
      Your original recording is never changed.
+     A recording that already has a finished copy in mastered/ (newer than the recording) is skipped,
+     so adding a few new days never redoes the ones already done. Use --redo to do them all again.
   4. Measures the finished file and prints a before/after table, flagging anything outside
      +/- 1 LU of its target or above -1 dBTP.
 
@@ -80,6 +82,7 @@ def main():
     ap.add_argument("--check-only", action="store_true", help="measure and report; change nothing")
     ap.add_argument("--target", type=float, help="override the loudness target in LUFS for every file")
     ap.add_argument("--bitrate", default="128k", help="MP3 bitrate (default 128k)")
+    ap.add_argument("--redo", action="store_true", help="master every recording again, even ones already done")
     a = ap.parse_args()
 
     need_tools()
@@ -89,7 +92,22 @@ def main():
     if not a.check_only:
         os.makedirs(OUT, exist_ok=True)
 
-    rows, problems = [], 0
+    rows, problems, skipped = [], 0, []
+    if not a.check_only and not a.redo:
+        todo = []
+        for f in files:
+            done = os.path.join(OUT, os.path.splitext(os.path.basename(f))[0] + ".mp3")
+            if os.path.exists(done) and os.path.getmtime(done) >= os.path.getmtime(f):
+                skipped.append(os.path.basename(f))
+            else:
+                todo.append(f)
+        files = todo
+        if skipped:
+            print(f"Already done, skipped: {len(skipped)} recording(s). (Use --redo to master them again.)")
+        if not files:
+            print("Nothing new to master. Every recording already has a finished copy in mastered/.")
+            print("Next: python3 tools/add-episodes.py mastered/")
+            return
     for n, f in enumerate(files, 1):
         name = os.path.basename(f)
         print(f"[{n} of {len(files)}] {name}", flush=True)
